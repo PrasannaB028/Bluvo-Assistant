@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bluvo Assistant</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+
+  <!-- Header -->
+  <div id="header">
+    <div class="logo">B</div>
+    <div style="flex:1">
+      <h1>Bluvo Assistant</h1>
+      <div id="site-date-display" style="font-size:10px;color:#475569;margin-top:1px;"></div>
+    </div>
+    <div id="status-dot" title="Backend status"></div>
+  </div>
+
+  <!-- Tab bar -->
+  <div id="tabs">
+    <button class="tab-btn active" data-tab="chat">Assistant</button>
+    <button class="tab-btn" data-tab="fastag">FASTag</button>
+    <button class="tab-btn" data-tab="sessions">History</button>
+  </div>
+
+  <!-- Current page info -->
+  <div id="page-bar">Waiting for page...</div>
+
+  <!-- Chat tab -->
+  <div id="chat-tab">
+    <div id="messages">
+      <div class="msg assistant" id="welcome-msg">
+        <div class="bubble" id="welcome-text">Loading...</div>
+      </div>
+    </div>
+
+    <!-- Workflow quick-actions (shown after agent answers) -->
+    <div id="quick-actions" style="display:none;">
+      <div class="qa-label">Quick Actions</div>
+      <div id="qa-buttons"></div>
+    </div>
+
+    <!-- Input area -->
+    <div id="input-area">
+      <button id="scan-btn">Scan Current Page</button>
+      <div id="input-wrap">
+        <textarea
+          id="msg-input"
+          placeholder="Ask anything — I read the website and answer..."
+          rows="1"
+        ></textarea>
+        <button id="send-btn" title="Send">&#9654;</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- FASTag Search tab -->
+  <div id="fastag-tab" style="display:none; flex:1; flex-direction:column; overflow:hidden;">
+    <div class="ft-search-section">
+      <div class="ft-section-title">FASTag Report Search</div>
+      <div class="ft-section-sub">Search by mobile number or customer ID</div>
+
+      <div class="ft-type-row">
+        <button class="ft-type-btn active" data-type="mobile">Mobile No</button>
+        <button class="ft-type-btn" data-type="customer_id">Customer ID</button>
+      </div>
+
+      <div class="ft-input-row">
+        <input id="ft-input" type="text" placeholder="Enter 10-digit mobile number..." maxlength="20" />
+        <button id="ft-search-btn">Search</button>
+      </div>
+
+      <div class="ft-fields-note">
+        Fields returned: Name · Mobile · Customer ID · VRN · Tag ID · Status · Balance · Bank · KYC · Vehicle Class · Dates
+      </div>
+    </div>
+
+    <div id="ft-results"></div>
+  </div>
+
+  <!-- Sessions tab -->
+  <div id="sessions-tab" style="display:none; flex:1; flex-direction:column;">
+    <div style="padding:8px;">
+      <button id="new-session-btn" style="width:100%;padding:7px;font-size:12px;background:#2563eb;border:none;border-radius:6px;color:#fff;cursor:pointer;">+ New Session</button>
+    </div>
+    <div id="sessions-panel" class="visible"></div>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>
