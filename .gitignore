@@ -1,3 +1,26 @@
 .claude
 .venv
 .env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime data
+data/assistant.db
+data/*.log
+data/sessions/
+data/cache/
+start.bat
+modal_serve.py
+MODAL_DEPLOY.md
+make_icons.py
+
+# Bluvo credentials (generated at runtime)
+backend/bluvo_config.json
+
+# Models (large binary files)
+models/
+
+temp/

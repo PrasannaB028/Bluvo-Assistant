@@ -1,1042 +1,698 @@
-const BACKEND = "http://127.0.0.1:8000";
+const BACKEND       = "http://127.0.0.1:8000";
+const SCAN_WAIT_NAV = 10000;
+const SCAN_WAIT_NOW = 2000;
 
-let sessionId = null;
-let isLoading = false;
-let modelInfo = null;
-let ftSearchType = "mobile";
+let pageData    = null;
+let chatHistory = [];
+let isStreaming  = false;
+let isScanning   = false;
+let currentUrl   = null;
+let scanTimer    = null;
+let healthOk     = false;
+let userName     = "";
 
-const messagesEl = document.getElementById("messages");
-const inputEl = document.getElementById("msg-input");
-const sendBtn = document.getElementById("send-btn");
-const statusDot = document.getElementById("status-dot");
-const pageBar = document.getElementById("page-bar");
-const scanBtn = document.getElementById("scan-btn");
-const sessionsPanel = document.getElementById("sessions-panel");
-const siteDateEl = document.getElementById("site-date-display");
+// DOM refs
+const messagesEl    = document.getElementById("messages");
+const inputEl       = document.getElementById("input");
+const sendBtn       = document.getElementById("send-btn");
+const statusDot     = document.getElementById("status-dot");
+const contextLabel  = document.getElementById("context-label");
+const suggestionsEl = document.getElementById("suggestions");
+const loadingBar    = document.getElementById("loading-bar");   // legacy (hidden via CSS)
+const loadingFill   = document.getElementById("loading-fill");  // new scan-bar-fill
+const loadingText   = document.getElementById("loading-text");  // legacy
+const inputHint     = document.getElementById("input-hint");
+const rescanBtn     = document.getElementById("rescan-btn");
+const scanOverlay   = document.getElementById("scan-overlay");
+const scanLabel     = document.getElementById("scan-label");
 
-document.addEventListener("DOMContentLoaded", async () => {
-  setWelcome();
-  await checkBackend();
-  await updatePageBar();
-  await restoreSession();
-  await loadSessions();
+// Style injection placeholder (styling handled in sidepanel.css)
+const geminiStyle = document.createElement("style");
+geminiStyle.textContent = ``;
 
-  document.querySelectorAll(".tab-btn").forEach(btn =>
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
+const DEFAULT_CHIPS = [
+  "Summarize this dashboard",
+  "What needs my attention today?",
+  "Show key operational metrics",
+];
 
-  sendBtn.addEventListener("click", handleSend);
-  inputEl.addEventListener("keydown", e => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleSend(); }
-  });
-  inputEl.addEventListener("input", () => {
-    inputEl.style.height = "auto";
-    inputEl.style.height = Math.min(inputEl.scrollHeight, 100) + "px";
-  });
+const ACTION_RE     = /\b(set date|filter by|show last|past \d+|last \d+ days?|this month|last month|current month|click|export|next page|previous page|change date|apply filter|today only)\b/i;
+const HISTORICAL_RE = /\b(compare|yesterday|last week|previous|last month|before|trend|over time|changed|grown|dropped|decline|increase|how does|vs\.?|versus)\b/i;
 
-  scanBtn.addEventListener("click", handleScan);
-  document.getElementById("new-session-btn").addEventListener("click", startNewSession);
-
-  // FASTag tab
-  document.querySelectorAll(".ft-type-btn").forEach(btn =>
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".ft-type-btn").forEach(b => b.classList.remove("active"));
-      btn.classList.add("active");
-      ftSearchType = btn.dataset.type;
-      document.getElementById("ft-input").placeholder =
-        ftSearchType === "mobile" ? "Enter 10-digit mobile number..." : "Enter customer ID...";
-    })
-  );
-  document.getElementById("ft-search-btn").addEventListener("click", handleFastagSearch);
-  document.getElementById("ft-input").addEventListener("keydown", e => {
-    if (e.key === "Enter") handleFastagSearch();
-  });
-
-  chrome.tabs.onActivated.addListener(updatePageBar);
-  chrome.tabs.onUpdated.addListener((_, info) => {
-    if (info.status === "complete") updatePageBar();
-  });
-});
-
-// ── Markdown renderer ─────────────────────────────────────────────────────────
-function renderMarkdown(raw) {
-  let t = raw
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-
-  // Headers → bold
-  t = t.replace(/^#{1,3} (.+)$/gm, "<strong>$1</strong>");
-  // Bold
-  t = t.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-  // Italic (don't match **)
-  t = t.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-  // Inline code
-  t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // Unordered list items
-  t = t.replace(/^[-•*] (.+)$/gm, "• $1");
-  // Paragraph breaks
-  t = t.replace(/\n\n/g, "<br><br>");
-  // Single line breaks
-  t = t.replace(/\n/g, "<br>");
-
-  return t;
-}
-
-// ── Startup ───────────────────────────────────────────────────────────────────
-function setWelcome() {
-  const el = document.getElementById("welcome-text");
-  if (!el) return;
-  el.innerHTML =
-    "Hi! I'm your <strong>Bluvo admin assistant</strong>.<br><br>" +
-    "I browse the entire Bluvo panel for you — dashboard, tickets, FASTag reports, wallets, KYV, and more — then give you a direct, human briefing.<br><br>" +
-    "<strong>What I can do:</strong><br>" +
-    "• <em>Overview:</em> \"What's pending today?\" → I visit dashboard + tickets + FASTag and summarise everything<br>" +
-    "• <em>Task briefing:</em> \"Which tasks should I do first?\" → I rank by urgency, age, and count with reasoning<br>" +
-    "• <em>FASTag lookup:</em> \"Find customer 9876543210\" → I search and pull full record + KYV status<br>" +
-    "• <em>Date awareness:</em> I flag overdue items, things due today, and expiring soon<br>" +
-    "• <em>Any Bluvo page:</em> Tickets, wallet, SBI requests, tag stock, commissions, RC generation<br><br>" +
-    "<strong>Try asking:</strong><br>" +
-    "• What are today's pending tasks?<br>" +
-    "• Show me rejected tickets this week<br>" +
-    "• Find FASTag for mobile 9876543210<br>" +
-    "• How many activations are pending?<br>" +
-    "• Give me a full dashboard summary<br><br>" +
-    "Just type and press Enter.";
-}
-
-async function checkBackend() {
+// ── Health check ──────────────────────────────────────────
+async function checkHealth() {
   try {
-    const r = await fetch(`${BACKEND}/api/health`, { signal: AbortSignal.timeout(3000) });
-    modelInfo = r.ok ? await r.json() : null;
-    statusDot.className = r.ok ? "online" : "";
+    const res = await fetch(`${BACKEND}/api/health`, { signal: AbortSignal.timeout(4000) });
+    healthOk = res.ok;
+    statusDot.className = res.ok ? "status-dot online" : "status-dot offline";
+    statusDot.title = res.ok ? "Backend online" : "Backend offline";
   } catch {
-    statusDot.className = "";
+    healthOk = false;
+    statusDot.className = "status-dot offline";
+    statusDot.title = "Backend offline — run start.bat first";
   }
 }
 
-async function updatePageBar() {
-  const tab = await bg("GET_CURRENT_TAB");
-  if (!tab) return;
-  const isWeb = tab.url && (tab.url.startsWith("http://") || tab.url.startsWith("https://"));
-  pageBar.textContent = isWeb ? tab.url : "Open a web page to use the assistant";
-  pageBar.style.color = isWeb ? "#475569" : "#7f1d1d";
-
-  if (isWeb) {
-    const data = await bg("INJECT_EXTRACT", { tabId: tab.tabId });
-    if (data?.site_date) {
-      siteDateEl.textContent = data.site_date + (data.site_time ? `  ${data.site_time}` : "");
-    } else {
-      siteDateEl.textContent = "";
-    }
-  } else {
-    siteDateEl.textContent = "";
-  }
+// ── Chip helpers ──────────────────────────────────────────
+function renderChips(chips) {
+  suggestionsEl.innerHTML = "";
+  (chips || DEFAULT_CHIPS).forEach((text) => {
+    const btn = document.createElement("button");
+    btn.className = "chip";
+    btn.textContent = text;
+    btn.addEventListener("click", () => sendMessage(text));
+    suggestionsEl.appendChild(btn);
+  });
 }
 
-async function extractCurrentPage() {
-  const tab = await bg("GET_CURRENT_TAB");
-  if (!tab?.url?.startsWith("http")) return null;
-  return await bg("INJECT_EXTRACT", { tabId: tab.tabId });
-}
-
-async function captureScreenshot(tabId) {
-  try {
-    const res = await bg("CAPTURE_SCREENSHOT", { tabId, quality: 55 });
-    return res?.b64 || null;
-  } catch {
-    return null;
-  }
-}
-
-// ── Scan button ───────────────────────────────────────────────────────────────
-async function handleScan() {
-  scanBtn.disabled = true;
-  scanBtn.textContent = "Reading page...";
-  const data = await extractCurrentPage();
-  scanBtn.disabled = false;
-  scanBtn.textContent = "Scan Current Page";
-
-  if (!data || data.error) {
-    appendMsg("assistant", "Could not read this page. Try refreshing it.");
-    return;
-  }
-
-  const rows = (data.tables || []).reduce((s, t) => s + (t.rows?.length || 0), 0);
-  const dateInfo = [data.site_date, data.site_time].filter(Boolean).join("  ");
-  appendMsg(
-    "assistant",
-    `**${data.title}**\n${data.url}` +
-      (dateInfo ? `\nDate on page: ${dateInfo}` : "") +
-      `\n\n- ${data.tables?.length || 0} table(s), ${rows} rows` +
-      `\n- ${Object.keys(data.metrics || {}).length} metric cards` +
-      `\n- ${(data.text?.length || 0).toLocaleString()} characters` +
-      (data.errors?.length ? `\n- ${data.errors.length} error(s) on page` : "") +
-      `\n\nAsk me anything about this page.`
-  );
-}
-
-// ── Send / agent ──────────────────────────────────────────────────────────────
-async function handleSend() {
-  const text = inputEl.value.trim();
-  if (!text || isLoading) return;
-  inputEl.value = "";
-  inputEl.style.height = "auto";
-  clearQuickActions();
-  appendMsg("user", text);
-  await runAgent(text);
-}
-
-async function runAgent(query) {
-  setLoading(true);
-  const tab = await bg("GET_CURRENT_TAB");
-  const tabId = tab?.tabId;
-  const trace = [];
-  const observations = [];
-  const maxSteps = 12;
-  let lastScreenshot = null;
+async function fetchAndUpdateChips(data) {
+  // Show defaults immediately, then replace with LLM suggestions
+  renderChips(DEFAULT_CHIPS);
+  suggestionsEl.classList.remove("hidden");
 
   try {
-    for (let stepNo = 1; stepNo <= maxSteps; stepNo++) {
-      step(`Step ${stepNo}/${maxSteps} — reading page…`);
-      const pageActions = await bg("GET_PAGE_ACTIONS", { tabId }) || {};
-      const currentTab = await bg("GET_CURRENT_TAB");
-      const currentUrl = pageActions.url || currentTab?.url || "";
-      const pageData = await bg("INJECT_EXTRACT", { tabId });
-
-      if (!pageData || pageData.error) {
-        clearStepLogs();
-        appendMsg("assistant", "Could not read the page. Please refresh and try again.");
-        setLoading(false);
-        return;
-      }
-
-      rememberObservation(observations, pageData);
-      updateSiteDate(pageData);
-
-      // Capture screenshot for visual context
-      lastScreenshot = await captureScreenshot(tabId);
-
-      const rows = (pageData.tables || []).reduce((s, t) => s + (t.rows?.length || 0), 0);
-      step(`Found: ${pageData.tables?.length || 0} table(s), ${rows} rows, ${Object.keys(pageData.metrics || {}).length} metrics`);
-      step("Thinking…");
-
-      const decisionRes = await fetchWithRetry(`${BACKEND}/api/agent-step`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          query,
-          current_url: currentUrl,
-          page_data: pageData,
-          page_actions: pageActions,
-          trace,
-          step_no: stepNo,
-          screenshot: lastScreenshot,
-        }),
-      });
-
-      if (!decisionRes.ok) throw new Error(`agent-step failed: ${await decisionRes.text()}`);
-      const decision = await decisionRes.json();
-      if (decision.reason) step(decision.reason);
-
-      if (decision.kind === "finish") {
-        clearStepLogs();
-        await streamFinalAnswer(query, observations, lastScreenshot);
-        setLoading(false);
-        return;
-      }
-
-      if (decision.kind !== "action" || !decision.action?.type) {
-        clearStepLogs();
-        appendMsg("assistant", "Could not decide a safe next step. Try rephrasing your question.");
-        setLoading(false);
-        return;
-      }
-
-      const result = await executeAgentAction(tabId, decision.action, currentUrl);
-      trace.push({ step: stepNo, url: currentUrl, action: decision.action, result });
-      if (!result?.ok) step(`Action note: ${result?.error || "unknown"}`);
-
-      // Smart wait based on action type
-      if (decision.action.type === "navigate") {
-        step("Waiting for page to load…");
-        await waitForStable(tabId);
-      } else if (isSearchAction(decision.action)) {
-        step("Waiting for search results…");
-        await waitForResults(tabId);
-      } else {
-        await sleep(postActionDelay(decision.action));
-      }
-    }
-
-    clearStepLogs();
-    step("Reached step limit — answering from collected data.");
-    await streamFinalAnswer(query, observations, lastScreenshot);
-  } catch (e) {
-    clearStepLogs();
-    appendMsg("assistant", "Error: " + e.message);
-  }
-
-  setLoading(false);
-}
-
-// Returns true if this action is a Search/Submit click
-function isSearchAction(action) {
-  if (action.type !== "click_text") return false;
-  return ["search", "find", "go", "apply", "submit", "filter"].includes((action.text || "").toLowerCase());
-}
-
-// After clicking Search, poll until table row count stabilises (results loaded)
-async function waitForResults(tabId, maxWait = 7000) {
-  const start = Date.now();
-  let prevRows = -1, stable = 0;
-  while (Date.now() - start < maxWait) {
-    await sleep(600);
-    try {
-      const data = await bg("INJECT_EXTRACT", { tabId });
-      if (!data || data.error) break;
-      const rows = (data.tables || []).reduce((s, t) => s + (t.rows?.length || 0), 0);
-      if (rows === prevRows && rows >= 0) {
-        stable++;
-        if (stable >= 2) break;   // rows stable for 1.2 s — results are in
-      } else {
-        stable = 0;
-      }
-      prevRows = rows;
-    } catch { break; }
-  }
-}
-
-// Smart wait: poll until page DOM is stable (replaces fixed navigate delay)
-async function waitForStable(tabId, maxWait = 9000) {
-  const start = Date.now();
-  let prevLen = 0, stable = 0;
-  while (Date.now() - start < maxWait) {
-    await sleep(500);
-    try {
-      const res = await bg("WAIT_AND_EXTRACT", { tabId, ms: 0 });
-      if (!res || res.error) break;
-      const rowCount = (res.tables || []).reduce((s, t) => s + (t.rows?.length || 0), 0);
-      const len = (res.text || "").length + rowCount * 50;
-      if (Math.abs(len - prevLen) < 60 && len > 100) {
-        stable++;
-        if (stable >= 2) break;
-      } else {
-        stable = 0;
-      }
-      prevLen = len;
-    } catch { break; }
-  }
-}
-
-// ── Agent actions ─────────────────────────────────────────────────────────────
-async function executeAgentAction(tabId, action, currentUrl) {
-  if (action.label) step(action.label);
-
-  if (action.type === "navigate") {
-    let url = action.url;
-    if (!url.startsWith("http")) {
-      try {
-        const origin = new URL(currentUrl).origin;
-        url = origin + url;
-      } catch {}
-    }
-    step(`Going to ${url}…`);
-    await bg("NAVIGATE", { url, tabId });
-    return { ok: true };
-  }
-
-  if (action.type === "wait") {
-    await sleep(action.ms || 1500);
-    return { ok: true };
-  }
-
-  if (action.type === "set_date_range") {
-    await setDateRange(tabId, action);
-    return { ok: true };
-  }
-
-  return await bg("EXECUTE_ACTION", { action, tabId });
-}
-
-async function setDateRange(tabId, action) {
-  const now = new Date();
-  const start = new Date(now);
-  if (action.months_back) start.setMonth(start.getMonth() - action.months_back);
-  if (action.days_back)   start.setDate(start.getDate() - action.days_back);
-  const fmt = d => `${String(d.getDate()).padStart(2,"0")}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()}`;
-  const startStr = fmt(start);
-  const endStr   = fmt(now);
-
-  // First open the filter/date panel if a Custom / Range button is visible
-  const pa = await bg("GET_PAGE_ACTIONS", { tabId }) || {};
-  const btns = pa.buttons || [];
-  const rangeBtn = btns.find(b => /custom|range|date filter/i.test(b));
-  if (rangeBtn) {
-    await bg("EXECUTE_ACTION", { tabId, action: { type: "click_text", text: rangeBtn } });
-    await sleep(600);
-  }
-
-  // Inject script to fill ALL visible date inputs in order: first = start, second = end
-  await bg("SET_DATE_INPUTS", { tabId, startStr, endStr });
-  await sleep(400);
-
-  // Click apply/search
-  for (const btn of ["Apply", "Search", "Submit", "Go", "Filter"]) {
-    const r = await bg("EXECUTE_ACTION", { action: { type: "click_text", text: btn }, tabId });
-    if (r?.ok) break;
-  }
-}
-
-// ── Final answer (SSE stream) ─────────────────────────────────────────────────
-async function streamFinalAnswer(query, observations, screenshot = null) {
-  const typing = showTyping();
-  try {
-    const payload = observations.slice(-3).map(slimObservationForAnswer);
-    const body = { message: query, session_id: sessionId, page_data: payload };
-    if (screenshot) body.screenshot = screenshot;
-    const res = await fetchWithRetry(`${BACKEND}/api/chat`, {
+    const res = await fetch(`${BACKEND}/api/suggestions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ page_data: data }),
+      signal: AbortSignal.timeout(12000),
     });
-    if (!res.ok) throw new Error(`chat failed: ${await res.text()}`);
-
-    typing.remove();
-    const msgEl = appendMsg("assistant", "");
-    const bubble = msgEl.querySelector(".bubble");
-    let full = "";
-
-    await readSSE(res, (ev, data) => {
-      if (ev === "session") { sessionId = data; saveSession(data); }
-      if (ev === "error") { bubble.innerHTML = renderMarkdown(JSON.parse(data)); scrollBottom(); }
-      if (ev === "token") {
-        full += JSON.parse(data);
-        bubble.textContent = full;
-        scrollBottom();
-      }
-    });
-
-    // Render markdown after full text is received
-    bubble.innerHTML = renderMarkdown(full);
-    scrollBottom();
-    showQuickActions(full);
-  } catch (e) {
-    typing.remove();
-    appendMsg("assistant", "Error: " + e.message);
-  }
-}
-
-function slimObservationForAnswer(obs) {
-  const clone = JSON.parse(JSON.stringify(obs));
-  delete clone._key;
-  clone.text = (clone.text || "").slice(0, 4000);
-  clone.links = (clone.links || []).slice(0, 10);
-  clone.errors = (clone.errors || []).slice(0, 6);
-  // Keep all tables fully — detail pages have KYV doc tables, vehicle info, etc.
-  clone.tables = (clone.tables || []).slice(0, 10).map(t => ({
-    headers: (t.headers || []).slice(0, 40),
-    rows: (t.rows || []).slice(0, 50).map(row => {
-      const out = {};
-      for (const [k, v] of Object.entries(row).slice(0, 40)) out[k] = String(v).slice(0, 200);
-      return out;
-    }),
-  }));
-  // Include key-value pairs from detail pages (customer info, vehicle info)
-  if (obs.keyValues && Object.keys(obs.keyValues).length > 0) {
-    clone.keyValues = obs.keyValues;
-  }
-  return clone;
-}
-
-function rememberObservation(observations, pageData) {
-  const copy = JSON.parse(JSON.stringify(pageData));
-  // Use URL + table row count + keyValue count as the dedup key so that
-  // navigating to a detail page (different URL) always creates a new entry.
-  const key = JSON.stringify({
-    url: copy.url,
-    tableCount: (copy.tables || []).length,
-    rowCount: (copy.tables || []).reduce((s, t) => s + (t.rows?.length || 0), 0),
-    kvCount: Object.keys(copy.keyValues || {}).length,
-    text: (copy.text || "").slice(0, 300),
-  });
-  const last = observations[observations.length - 1];
-  if (!last || last._key !== key) {
-    copy._key = key;
-    observations.push(copy);
-  } else {
-    observations[observations.length - 1] = { ...copy, _key: key };
-  }
-}
-
-function updateSiteDate(pageData) {
-  if (pageData.site_date) {
-    siteDateEl.textContent = pageData.site_date + (pageData.site_time ? `  ${pageData.site_time}` : "");
-  }
-}
-
-function postActionDelay(action) {
-  if (action.type === "navigate") return 3500;
-  if (action.type === "set_date_range") return 3000;
-  if (action.type === "wait") return 300;
-  if (action.type === "type_text") return 600;
-  if (action.type === "click_text") {
-    const t = (action.text || "").toLowerCase();
-    if (["search", "find", "apply", "submit", "go", "filter"].includes(t)) return 3500;
-    return 1500;
-  }
-  if (action.type === "click_row") return 3000;
-  return 2000;
-}
-
-// ── Workflow quick-actions ────────────────────────────────────────────────────
-
-// Contextual quick-action button definitions
-// Each entry: { label, query, type }
-// type: "action" (blue tint) or default (gray)
-const QUICK_ACTION_SETS = [
-  {
-    triggers: ["pending", "approval", "fastag activation", "activate"],
-    buttons: [
-      { label: "Approve Pending Activations", query: "approve all pending FASTag activations", type: "action" },
-      { label: "Show All Pending FASTag", query: "show me all pending FASTag approvals" },
-    ],
-  },
-  {
-    triggers: ["ticket", "task", "support", "open", "b2b"],
-    buttons: [
-      { label: "Show Open Tickets", query: "show me all open and pending tickets" },
-      { label: "Close Completed Tasks", query: "close all completed tickets", type: "action" },
-    ],
-  },
-  {
-    triggers: ["reject", "rejected", "decline"],
-    buttons: [
-      { label: "Review Rejected Items", query: "show me all rejected FASTag and ticket items" },
-    ],
-  },
-  {
-    triggers: ["wallet", "balance", "recharge"],
-    buttons: [
-      { label: "Check Wallet Status", query: "show wallet management overview and balances" },
-    ],
-  },
-  {
-    triggers: ["commission", "earning", "payout"],
-    buttons: [
-      { label: "Commission Summary", query: "show commission summary for this month" },
-    ],
-  },
-];
-
-// Always-visible quick-action shortcuts
-const PERSISTENT_ACTIONS = [
-  { label: "Daily Overview", query: "give me a full dashboard overview for today" },
-  { label: "Pending Tasks", query: "what are all the pending tasks and tickets I need to do?" },
-  { label: "FASTag Queue", query: "how many FASTag activations are pending approval?" },
-];
-
-function showQuickActions(answerText) {
-  const panel = document.getElementById("quick-actions");
-  const buttonsEl = document.getElementById("qa-buttons");
-  buttonsEl.innerHTML = "";
-
-  const lower = (answerText || "").toLowerCase();
-  const shown = new Set();
-
-  // Add contextual buttons based on what the answer talked about
-  for (const set of QUICK_ACTION_SETS) {
-    if (set.triggers.some(t => lower.includes(t))) {
-      for (const btn of set.buttons) {
-        if (!shown.has(btn.label)) {
-          shown.add(btn.label);
-          buttonsEl.appendChild(makeQaBtn(btn));
-        }
-      }
-    }
-  }
-
-  // Always add persistent shortcuts (skip duplicates)
-  for (const btn of PERSISTENT_ACTIONS) {
-    if (!shown.has(btn.label)) {
-      shown.add(btn.label);
-      buttonsEl.appendChild(makeQaBtn(btn));
-    }
-  }
-
-  panel.style.display = "block";
-}
-
-function makeQaBtn({ label, query, type }) {
-  const btn = document.createElement("button");
-  btn.className = "qa-btn" + (type === "action" ? " qa-action" : "");
-  btn.textContent = label;
-  btn.addEventListener("click", () => {
-    clearQuickActions();
-    inputEl.value = "";
-    appendMsg("user", query);
-    runAgent(query);
-  });
-  return btn;
-}
-
-function clearQuickActions() {
-  const panel = document.getElementById("quick-actions");
-  if (panel) panel.style.display = "none";
-  const btns = document.getElementById("qa-buttons");
-  if (btns) btns.innerHTML = "";
-}
-
-// ── SSE reader ────────────────────────────────────────────────────────────────
-async function readSSE(response, onEvent) {
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split("\n\n");
-    buffer = parts.pop();
-    for (const part of parts) {
-      let ev = "message", data = "";
-      for (const line of part.split("\n")) {
-        if (line.startsWith("event: ")) ev = line.slice(7).trim();
-        if (line.startsWith("data: ")) data = line.slice(6);
-      }
-      if (data) onEvent(ev, data);
-    }
-  }
-}
-
-// ── DOM helpers ───────────────────────────────────────────────────────────────
-function appendMsg(role, text) {
-  const div = document.createElement("div");
-  div.className = `msg ${role}`;
-  const content = role === "assistant" ? renderMarkdown(text) : escHtml(text);
-  div.innerHTML = `<div class="bubble">${content}</div>`;
-  messagesEl.appendChild(div);
-  scrollBottom();
-  return div;
-}
-
-function step(text) {
-  const div = document.createElement("div");
-  div.className = "step-log";
-  div.textContent = text;
-  messagesEl.appendChild(div);
-  scrollBottom();
-}
-
-function clearStepLogs() {
-  messagesEl.querySelectorAll(".step-log").forEach(el => el.remove());
-}
-
-function showTyping() {
-  const div = document.createElement("div");
-  div.className = "msg assistant";
-  div.innerHTML = `<div class="typing"><span></span><span></span><span></span></div>`;
-  messagesEl.appendChild(div);
-  scrollBottom();
-  return div;
-}
-
-function scrollBottom() {
-  messagesEl.scrollTop = messagesEl.scrollHeight;
-}
-
-function sleep(ms) {
-  return new Promise(r => setTimeout(r, ms));
-}
-
-async function fetchWithRetry(url, options, retries = 3) {
-  let lastErr;
-  for (let i = 0; i < retries; i++) {
-    try {
-      const res = await fetch(url, options);
-      return res;
-    } catch (e) {
-      lastErr = e;
-      if (i < retries - 1) await sleep(800 * (i + 1));
-    }
-  }
-  throw lastErr;
-}
-
-function setLoading(value) {
-  isLoading = value;
-  sendBtn.disabled = value;
-  scanBtn.disabled = value;
-  const ftBtn = document.getElementById("ft-search-btn");
-  if (ftBtn) ftBtn.disabled = value;
-}
-
-function escHtml(text) {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/\n/g, "<br>");
-}
-
-// ── Tabs ──────────────────────────────────────────────────────────────────────
-function switchTab(tab) {
-  document.querySelectorAll(".tab-btn").forEach(btn =>
-    btn.classList.toggle("active", btn.dataset.tab === tab));
-  document.getElementById("chat-tab").style.display = tab === "chat" ? "flex" : "none";
-  document.getElementById("fastag-tab").style.display = tab === "fastag" ? "flex" : "none";
-  document.getElementById("sessions-tab").style.display = tab === "sessions" ? "flex" : "none";
-  if (tab === "sessions") loadSessions();
-}
-
-// ── Sessions ──────────────────────────────────────────────────────────────────
-function saveSession(id) {
-  sessionId = id;
-  chrome.storage.local.set({ lastSessionId: id });
-}
-
-async function restoreSession() {
-  const data = await chrome.storage.local.get("lastSessionId");
-  if (!data.lastSessionId) return;
-  sessionId = data.lastSessionId;
-  try {
-    const r = await fetch(`${BACKEND}/api/sessions/${sessionId}`, { signal: AbortSignal.timeout(3000) });
-    if (!r.ok) return;
-    const { messages } = await r.json();
-    if (messages?.length) {
-      messagesEl.innerHTML = "";
-      messages.forEach(m => appendMsg(m.role, m.content));
+    if (!res.ok) return;
+    const { suggestions } = await res.json();
+    if (suggestions?.length) {
+      renderChips(suggestions);
     }
   } catch {}
 }
 
-async function startNewSession() {
-  sessionId = null;
-  chrome.storage.local.remove("lastSessionId");
-  messagesEl.innerHTML = "";
-  const welcome = document.createElement("div");
-  welcome.className = "msg assistant";
-  welcome.id = "welcome-msg";
-  welcome.innerHTML = `<div class="bubble" id="welcome-text"></div>`;
-  messagesEl.appendChild(welcome);
-  setWelcome();
-  switchTab("chat");
-}
-
-async function loadSessions() {
-  try {
-    const { sessions } = await fetch(`${BACKEND}/api/sessions`).then(r => r.json());
-    sessionsPanel.innerHTML = "";
-    if (!sessions.length) {
-      sessionsPanel.innerHTML = `<div class="empty-state"><p>No sessions yet</p></div>`;
-      return;
-    }
-    sessions.forEach(s => {
-      const div = document.createElement("div");
-      div.className = "session-item";
-      div.innerHTML =
-        `<div class="session-item-main">` +
-          `<div class="session-id">Session ${s.id}</div>` +
-          `<div class="session-url">${escHtml(s.last_url || "-")}</div>` +
-          `<div class="session-time">${new Date(s.created_at).toLocaleDateString()}</div>` +
-        `</div>` +
-        `<button class="session-delete" title="Delete session">✕</button>`;
-      div.querySelector(".session-item-main").addEventListener("click", () => loadSessionChat(s.id));
-      div.querySelector(".session-delete").addEventListener("click", async (e) => {
-        e.stopPropagation();
-        if (!confirm(`Delete session ${s.id}?`)) return;
-        await fetch(`${BACKEND}/api/sessions/${s.id}`, { method: "DELETE" });
-        if (sessionId === s.id) {
-          sessionId = null;
-          chrome.storage.local.remove("lastSessionId");
-        }
-        div.remove();
-        if (!sessionsPanel.querySelector(".session-item")) {
-          sessionsPanel.innerHTML = `<div class="empty-state"><p>No sessions yet</p></div>`;
-        }
-      });
-      sessionsPanel.appendChild(div);
-    });
-  } catch {
-    sessionsPanel.innerHTML = `<div class="empty-state"><p>Backend offline</p></div>`;
-  }
-}
-
-async function loadSessionChat(id) {
-  sessionId = id;
-  saveSession(id);
-  switchTab("chat");
-  messagesEl.innerHTML = "";
-  try {
-    const { messages } = await fetch(`${BACKEND}/api/sessions/${id}`).then(r => r.json());
-    messages.forEach(m => appendMsg(m.role, m.content));
-  } catch {
-    appendMsg("assistant", "Could not load history.");
-  }
-}
-
-function bg(type, extra = {}) {
-  return new Promise(resolve => chrome.runtime.sendMessage({ type, ...extra }, res => resolve(res || null)));
-}
-
-// ── FASTag Search Tab ──────────────────────────────────────────────────────────
-const FASTAG_FIELD_GROUPS = [
-  {
-    label: "Customer Info",
-    keys: ["Customer Name", "Name", "Full Name", "Mobile", "Mobile No", "Mobile Number", "Phone",
-           "Customer ID", "Customer Id", "Cust ID", "Cust Id", "Cust No"],
-  },
-  {
-    label: "Tag Details",
-    keys: ["Tag ID", "Tag Id", "Tag Serial", "Tag Serial No", "Serial Number", "Serial No",
-           "VRN", "Vehicle No", "Vehicle Number", "Vehicle Registration", "Registration No",
-           "Status", "Tag Status", "FASTag Status"],
-  },
-  {
-    label: "Financial",
-    keys: ["Balance", "Wallet Balance", "Available Balance",
-           "Bank", "Bank Name", "Issuer Bank", "Issuer"],
-  },
-  {
-    label: "KYC & Vehicle",
-    keys: ["KYC", "KYC Status", "Vehicle Class", "Class", "Class of Vehicle", "Tag Class"],
-  },
-  {
-    label: "Dates",
-    keys: ["Activation Date", "Activated On", "Issue Date", "Issued On", "Created", "Created At",
-           "Last Transaction", "Last Txn", "Last Transaction Date", "Last Recharge"],
-  },
-];
-
-async function handleFastagSearch() {
-  const value = document.getElementById("ft-input").value.trim();
-  if (!value || isLoading) return;
-
-  if (ftSearchType === "mobile" && !/^[6-9]\d{9}$/.test(value)) {
-    ftShowError("Enter a valid 10-digit Indian mobile number (starts with 6–9).");
-    return;
-  }
-  if (ftSearchType === "customer_id" && !/^\d{4,12}$/.test(value)) {
-    ftShowError("Enter a valid customer ID (4–12 digits).");
-    return;
-  }
-
-  document.getElementById("ft-results").innerHTML = "";
-  await runFastagSearch(ftSearchType, value);
-}
-
-async function runFastagSearch(searchType, value) {
-  setLoading(true);
-
-  const query = searchType === "mobile"
-    ? `Search fastag report for mobile number ${value} and show customer details`
-    : `Search fastag report for customer ID ${value} and show customer details`;
-
-  const tab = await bg("GET_CURRENT_TAB");
-  const tabId = tab?.tabId;
-  const tabUrl = tab?.url || "";
-
-  if (!tabUrl.includes("bluvo.in")) {
-    ftShowError("Please open the Bluvo admin panel in your browser tab first.");
-    setLoading(false);
-    return;
-  }
-
-  try {
-    // Step 1: Navigate to FASTag Reports if not already there
-    if (!tabUrl.includes("/admin/fastag/reports")) {
-      ftLog("Opening FASTag Reports…");
-      const origin = new URL(tabUrl).origin;
-      await bg("NAVIGATE", { url: `${origin}/admin/fastag/reports`, tabId });
-      ftLog("Waiting for page to load…");
-      await waitForStable(tabId, 9000);
-    }
-
-    // Step 2: Open the filter panel if a Filter button exists (reveals search inputs)
-    ftLog("Opening filter panel…");
-    const pa = await bg("GET_PAGE_ACTIONS", { tabId }) || {};
-    const buttons = pa.buttons || [];
-    const filterBtn = buttons.find(b => /^filter$/i.test(b.trim())) ||
-                      buttons.find(b => /filter/i.test(b.trim()));
-    if (filterBtn) {
-      await bg("EXECUTE_ACTION", { tabId, action: { type: "click_text", text: filterBtn } });
-      await sleep(700);
-    }
-
-    // Step 3: Type value — tries visible inputs, falls back to DOM scan
-    ftLog(`Entering ${searchType === "mobile" ? "mobile number" : "customer ID"}…`);
-    let typed = await bg("FIND_AND_TYPE", { tabId, value });
-
-    // If still not found, wait another second for React to render and retry once
-    if (!typed?.ok) {
-      await sleep(1000);
-      typed = await bg("FIND_AND_TYPE", { tabId, value });
-    }
-
-    if (!typed?.ok) {
-      ftShowError("Could not find the search input. Please click the Filter button on the page manually and try again.");
-      setLoading(false);
-      return;
-    }
-    await sleep(400);
-
-    // Step 4: Click the Search button
-    ftLog("Clicking Search…");
-    const pa2 = await bg("GET_PAGE_ACTIONS", { tabId }) || {};
-    const btns2 = pa2.buttons || [];
-    const searchBtnText =
-      btns2.find(b => /^search$/i.test(b.trim())) ||
-      btns2.find(b => /search/i.test(b.trim())) ||
-      "Search";
-    await bg("EXECUTE_ACTION", { tabId, action: { type: "click_text", text: searchBtnText } });
-
-    // Step 5: Wait for results
-    ftLog("Waiting for results…");
-    await waitForResults(tabId);
-    ftClearLogs();
-
-    // Step 6: Extract and display
-    const observations = [await bg("INJECT_EXTRACT", { tabId })];
-    await ftShowResults(tabId, searchType, value, query, observations);
-
-  } catch (e) {
-    ftClearLogs();
-    ftShowError("Error: " + e.message);
-  }
-
-  setLoading(false);
-}
-
-async function ftShowResults(tabId, searchType, value, query, observations) {
-  // Give the table a final moment to settle after the agent loop ends
-  await sleep(1200);
-  const screenshot = await captureScreenshot(tabId);
-  const ftData = await bg("GET_FASTAG_DATA", { tabId });
-  if (ftData?.records?.length) {
-    renderFastagCards(ftData.records, searchType, value);
+// ── UI helpers ────────────────────────────────────────────
+function setInputReady(ready) {
+  inputEl.disabled = !ready;
+  sendBtn.disabled = !ready;
+  if (ready) {
+    inputEl.placeholder = "Ask about this page…";
+    inputHint.textContent = "Enter to send · Shift+Enter for new line";
+    inputHint.className = "input-hint ready";
   } else {
-    await streamFastagAnswer(query, observations, screenshot);
+    inputEl.placeholder = "Scanning page…";
+    inputHint.textContent = "Scanning…";
+    inputHint.className = "input-hint";
+    suggestionsEl.classList.add("hidden");
   }
 }
 
-function renderFastagCards(records, searchType, value) {
-  const ftResults = document.getElementById("ft-results");
-  const allShownKeys = FASTAG_FIELD_GROUPS.flatMap(g => g.keys);
-
-  const header = document.createElement("div");
-  header.className = "ft-result-header";
-  const label = searchType === "mobile" ? "mobile" : "customer ID";
-  header.innerHTML = `Found <strong>${records.length}</strong> result(s) for ${label}: <strong>${escHtml(value)}</strong>`;
-  ftResults.appendChild(header);
-
-  records.forEach((record, idx) => {
-    const card = document.createElement("div");
-    card.className = "ft-result-card";
-
-    let html = `<div class="ft-card-index">#${idx + 1}</div>`;
-
-    for (const group of FASTAG_FIELD_GROUPS) {
-      const matched = group.keys.filter(k => record[k] !== undefined && String(record[k]).trim() !== "");
-      if (!matched.length) continue;
-
-      html += `<div class="ft-field-group">`;
-      html += `<div class="ft-field-group-label">${group.label}</div>`;
-      for (const k of matched) {
-        const val = String(record[k]).trim();
-        const isStatus = /status/i.test(k);
-        let valueHtml;
-        if (isStatus) {
-          const cls = /\bactive\b/i.test(val) ? "ft-badge-green"
-            : /block|suspend|cancel/i.test(val) ? "ft-badge-red"
-            : /pending|inactive|kyc/i.test(val) ? "ft-badge-yellow"
-            : "ft-badge-gray";
-          valueHtml = `<span class="ft-badge ${cls}">${escHtml(val)}</span>`;
-        } else {
-          valueHtml = `<span class="ft-field-value">${escHtml(val)}</span>`;
-        }
-        html += `<div class="ft-field"><span class="ft-field-label">${escHtml(k)}</span>${valueHtml}</div>`;
-      }
-      html += `</div>`;
-    }
-
-    // Any remaining columns not in the predefined groups
-    const remaining = Object.entries(record).filter(
-      ([k, v]) => !allShownKeys.includes(k) && String(v).trim() !== "" && k !== "S.No" && k !== "#"
-    );
-    if (remaining.length) {
-      html += `<div class="ft-field-group"><div class="ft-field-group-label">Other</div>`;
-      for (const [k, v] of remaining) {
-        html += `<div class="ft-field"><span class="ft-field-label">${escHtml(k)}</span><span class="ft-field-value">${escHtml(String(v).trim())}</span></div>`;
-      }
-      html += `</div>`;
-    }
-
-    card.innerHTML = html;
-    ftResults.appendChild(card);
-  });
+function showLoadingBar(pct, text) {
+  // Show the new animated scan overlay
+  scanOverlay.classList.remove("hidden");
+  if (loadingFill)  loadingFill.style.width  = pct + "%";
+  if (scanLabel)    scanLabel.textContent     = text;
+  // hide the messages area while scanning so the overlay fills the space
+  messagesEl.style.display = "none";
 }
 
-async function streamFastagAnswer(query, observations, screenshot = null) {
-  const ftResults = document.getElementById("ft-results");
-  const typingEl = document.createElement("div");
-  typingEl.className = "msg assistant";
-  typingEl.innerHTML = `<div class="typing"><span></span><span></span><span></span></div>`;
-  ftResults.appendChild(typingEl);
+function hideLoadingBar() {
+  if (loadingFill) loadingFill.style.width = "100%";
+  setTimeout(() => {
+    scanOverlay.classList.add("hidden");
+    if (loadingFill) loadingFill.style.width = "0%";
+    messagesEl.style.display = "";
+  }, 500);
+}
+
+function setContextLabel(state, text) {
+  contextLabel.textContent = text;
+  contextLabel.className = `context-label ${state}`;
+}
+
+function cancelScan() {
+  if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+}
+
+// ── Reset chat ────────────────────────────────────────────
+function resetChat(url, title) {
+  pageData      = null;
+  chatHistory   = [];
+  messagesEl.innerHTML = "";
+  currentUrl    = url;
+  isScanning    = false;   // unlock any stale scan lock on reset
+  setInputReady(false);
+  rescanBtn.disabled = true;
+  suggestionsEl.classList.add("hidden");
+}
+
+function safePathname(url) {
+  try { return new URL(url).pathname; } catch { return url; }
+}
+
+/**
+ * Converts a URL into a human-readable page name.
+ * https://admin.bluvo.in/admin/fastag-dashboard → "Fastag Dashboard"
+ * https://admin.bluvo.in/admin/users/list      → "Users List"
+ * Falls back to hostname if path is just "/"
+ */
+function pageNameFromUrl(url) {
+  try {
+    const { pathname, hostname } = new URL(url);
+    const segments = pathname.split("/").filter(Boolean);
+    if (!segments.length) return hostname;
+    // Use the last segment (most specific)
+    const slug = segments[segments.length - 1];
+    // kebab-case / snake_case → Title Case
+    return slug
+      .replace(/[-_]+/g, " ")
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+  } catch {
+    return "Dashboard";
+  }
+}
+
+// ── Scan flow ─────────────────────────────────────────────
+function scanPage(url, title, waitMs) {
+  cancelScan();
+  resetChat(url, title);
+  setContextLabel("loading", "Scanning…");
+  rescanBtn.disabled = true;
+
+  const isLong = waitMs >= 8000;
+  const steps = isLong
+    ? [
+        { pct: 10, text: "Waiting for page data…",  delay: 0 },
+        { pct: 35, text: "Checking content…",        delay: Math.round(waitMs * 0.3) },
+        { pct: 65, text: "Almost ready…",            delay: Math.round(waitMs * 0.6) },
+        { pct: 85, text: "Extracting dashboard…",    delay: Math.round(waitMs * 0.85) },
+      ]
+    : [
+        { pct: 20, text: "Scanning page…",           delay: 0 },
+        { pct: 70, text: "Extracting data…",         delay: Math.round(waitMs * 0.5) },
+      ];
+
+  steps.forEach(({ pct, text, delay }) => { setTimeout(() => showLoadingBar(pct, text), delay); });
+
+  scanTimer = setTimeout(() => {
+    scanTimer = null;
+    showLoadingBar(95, "Extracting…");
+    doExtract(url);
+  }, waitMs);
+}
+
+async function doExtract(url) {
+  if (isScanning) return;   // prevent concurrent/duplicate extractions
+  isScanning = true;
+  try {
+    const response = await new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "GET_PAGE_DATA" }, resolve)
+    );
+
+    const data = response?.data;
+
+    // Capture user name if found
+    if (data?.user_name) userName = data.user_name;
+
+    const hasData = data && (
+      data.page_title ||
+      (data.metrics?.length > 0) ||
+      (data.tables?.length > 0)
+    );
+
+    if (hasData) {
+      pageData = data;
+      const mCount = data.metrics?.length || 0;
+      const tCount = data.tables?.length  || 0;
+      const cCount = data.charts?.length  || 0;
+      const parts  = [
+        mCount && `${mCount} metrics`,
+        tCount && `${tCount} tables`,
+        cCount && `${cCount} charts`,
+      ].filter(Boolean);
+
+      // Always derive display name from URL — page <title> tags are often wrong/blank
+      const displayName = pageNameFromUrl(url);
+
+      setContextLabel("active", displayName);
+      hideLoadingBar();
+      setInputReady(true);
+      rescanBtn.disabled = false;
+
+      saveSnapshot(data);
+      ingestData(data);   // ← print to terminal + save temp/page_data.json
+      appendReadyNotice(displayName, parts.join(", "));
+
+      // Fetch context-aware chips in background (replaces defaults when ready)
+      fetchAndUpdateChips(data);
+
+    } else {
+      setContextLabel("empty", pageNameFromUrl(url) + " — no data");
+      hideLoadingBar();
+      setInputReady(true);
+      rescanBtn.disabled = false;
+      appendNoDataNotice();
+      renderChips(DEFAULT_CHIPS);
+      suggestionsEl.classList.remove("hidden");
+    }
+  } catch {
+    setContextLabel("empty", "Scan failed");
+    hideLoadingBar();
+    setInputReady(true);
+    rescanBtn.disabled = false;
+  } finally {
+    isScanning = false;
+  }
+}
+
+// ── Messages ──────────────────────────────────────────────
+function appendReadyNotice(title, info) {
+  // Remove any duplicate ready notices + static welcome placeholder
+  messagesEl.querySelectorAll(".ready-notice").forEach(el => el.remove());
+  document.getElementById("welcome")?.remove();
+
+  const greeting = userName ? `Hello, ${userName}!` : "Hello!";
+  const div = document.createElement("div");
+  div.className = "message assistant ready-notice";
+  // Build glowing badge pills from the info string ("26 metrics, 2 tables")
+  const badgeHtml = info
+    ? info.split(",").map(s => s.trim()).filter(Boolean)
+        .map(s => `<span class="metric-badge">${escapeHtml(s)}</span>`).join(" ")
+    : "";
+
+  div.innerHTML = `
+    <div class="ready-greeting">${escapeHtml(greeting)}</div>
+    <div class="ready-sub">
+      I've scanned <strong>${escapeHtml(title)}</strong>${badgeHtml ? " &mdash; " + badgeHtml : ""}.<br>
+      How can I help you today?
+    </div>
+  `;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function appendNoDataNotice() {
+  messagesEl.querySelectorAll(".ready-notice").forEach(el => el.remove());
+  document.getElementById("welcome")?.remove();
+  const div = document.createElement("div");
+  div.className = "message assistant ready-notice";
+  div.innerHTML = `
+    <div class="ready-greeting">Hello!</div>
+    <div class="ready-sub">
+      No structured data found on this page.<br>
+      You can still ask me questions — or click <strong>Rescan ↻</strong> after the page fully loads.
+    </div>`;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+// ── Snapshot helpers ──────────────────────────────────────
+function saveSnapshot(data) {
+  if (!data?.url) return;
+  fetch(`${BACKEND}/api/snapshot`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: data.url, page_data: data }),
+  }).catch(() => {});
+}
+
+// ── Ingest — send full data to backend for terminal print + temp file ──
+function ingestData(data) {
+  if (!data) return;
+  fetch(`${BACKEND}/api/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  }).catch(() => {});
+}
+
+async function fetchSnapshots(url) {
+  try {
+    const res = await fetch(`${BACKEND}/api/snapshots?url=${encodeURIComponent(url)}`);
+    if (!res.ok) return [];
+    const { snapshots } = await res.json();
+    return snapshots || [];
+  } catch { return []; }
+}
+
+// ── Page change listeners ─────────────────────────────────
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === "PAGE_CHANGED" || msg.type === "TAB_CHANGED") {
+    const url   = msg.url || msg.data?.url || "";
+    const title = msg.data?.page_title || "";
+    // Only trigger if URL actually changed — prevents double-scan on first load
+    if (url && url !== currentUrl && !isScanning) {
+      scanPage(url, title, SCAN_WAIT_NAV);
+    }
+  }
+});
+
+// ── Rescan button ─────────────────────────────────────────
+rescanBtn.addEventListener("click", () => {
+  if (!currentUrl) return;
+  scanPage(currentUrl, "", SCAN_WAIT_NOW);
+});
+
+// ── Send message ──────────────────────────────────────────
+async function sendMessage(question) {
+  if (isStreaming || !question.trim()) return;
+  suggestionsEl.classList.add("hidden");
+  inputEl.value = "";
+  autoResize();
+  if (ACTION_RE.test(question)) {
+    await handleAction(question);
+  } else {
+    await doChat(question);
+  }
+}
+
+// ── Action flow ───────────────────────────────────────────
+async function handleAction(question) {
+  isStreaming = true;
+  sendBtn.disabled = true;
+  appendMessage("user", question);
+  const actionEl = appendActionBubble("Detecting action…");
 
   try {
-    const payload = observations.slice(-3).map(slimObservationForAnswer);
-    const body = { message: query, page_data: payload };
-    if (screenshot) body.screenshot = screenshot;
-    const res = await fetchWithRetry(`${BACKEND}/api/chat`, {
+    const res = await fetch(`${BACKEND}/api/action`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ question, page_data: pageData || undefined }),
     });
-    if (!res.ok) throw new Error(`chat failed: ${await res.text()}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const { action_data, description } = await res.json();
 
-    typingEl.remove();
-    const answerDiv = document.createElement("div");
-    answerDiv.className = "ft-answer-text";
-    ftResults.appendChild(answerDiv);
-    let full = "";
+    if (!action_data || action_data.action === "none") {
+      actionEl.remove();
+      isStreaming = false;
+      sendBtn.disabled = false;
+      await doChat(question);
+      return;
+    }
 
-    await readSSE(res, (ev, data) => {
-      if (ev === "token") {
-        full += JSON.parse(data);
-        answerDiv.innerHTML = renderMarkdown(full);
-        ftResults.scrollTop = ftResults.scrollHeight;
-      }
-    });
+    updateActionBubble(actionEl, description || "Executing…");
+
+    const execResult = await new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "EXECUTE_ACTION", action: action_data }, resolve)
+    );
+
+    if (!execResult?.ok) {
+      updateActionBubble(actionEl, "Filter not found — answering with current data");
+      await new Promise((r) => setTimeout(r, 700));
+      actionEl.remove();
+      isStreaming = false;
+      sendBtn.disabled = false;
+      await doChat(question);
+      return;
+    }
+
+    updateActionBubble(actionEl, "Waiting for page to refresh…");
+    await new Promise((r) => setTimeout(r, 2000));
+    updateActionBubble(actionEl, "Rescanning…");
+
+    const reScan = await new Promise((resolve) =>
+      chrome.runtime.sendMessage({ type: "GET_PAGE_DATA" }, resolve)
+    );
+    if (reScan?.data) {
+      pageData = reScan.data;
+      setContextLabel("active", pageNameFromUrl(pageData.url));
+    }
+
+    actionEl.remove();
+    isStreaming = false;
+    sendBtn.disabled = false;
+    await doChat(question);
   } catch (e) {
-    typingEl.remove();
-    ftShowError("Could not retrieve answer: " + e.message);
+    actionEl.remove();
+    appendMessage("assistant", `Error: ${e.message}`);
+    isStreaming = false;
+    sendBtn.disabled = false;
   }
 }
 
-function ftLog(text) {
-  const ftResults = document.getElementById("ft-results");
+// ── Chat flow ─────────────────────────────────────────────
+async function doChat(question) {
+  isStreaming = true;
+  sendBtn.disabled = true;
+
+  const lastUser = messagesEl.querySelector(".message.user:last-of-type .bubble");
+  if (!lastUser || lastUser.textContent.trim() !== question.trim()) {
+    appendMessage("user", question);
+  }
+
+  let currentStep = "Generating response...";
+  const typingEl = appendTyping(currentStep);
+  const startTime = Date.now();
+  const timerInterval = setInterval(() => {
+    const elapsed = Math.floor((Date.now() - startTime) / 1000);
+    // After 8s with no response, show a cold-start hint
+    if (elapsed === 8) {
+      currentStep = "Starting up GPU (cold start ~40s)…";
+    } else if (elapsed === 30) {
+      currentStep = "Almost ready, loading model…";
+    }
+    const timeStr = ` (${elapsed}s)`;
+    updateTyping(typingEl, currentStep + timeStr);
+  }, 1000);
+
+  let snapshots = [];
+  if (HISTORICAL_RE.test(question) && pageData?.url) {
+    currentStep = "Fetching historical data...";
+    snapshots = await fetchSnapshots(pageData.url);
+  }
+
+  currentStep = "Generating response...";
+  try {
+    const res = await fetch(`${BACKEND}/api/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question,
+        page_data: pageData || undefined,
+        history: chatHistory.slice(-10),
+        snapshots,
+      }),
+    });
+
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    typingEl.remove();
+    const msgEl  = appendMessage("assistant", "");
+    const bubble = msgEl.querySelector(".bubble");
+
+    let full    = "";
+    const reader  = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer    = "";
+    let firstChunk = true;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (firstChunk) {
+        clearInterval(timerInterval);
+        firstChunk = false;
+      }
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        const payload = line.slice(6).trim();
+        if (payload === "[DONE]") break;
+        try {
+          const chunk = JSON.parse(payload);
+          full += chunk.text || "";
+          bubble.innerHTML = renderMarkdown(full) + '<span class="stream-cursor"></span>';
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+        } catch {}
+      }
+    }
+
+    // Remove cursor when stream is done
+    bubble.innerHTML = renderMarkdown(full);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+
+    chatHistory.push({ role: "user", content: question });
+    chatHistory.push({ role: "assistant", content: full });
+
+  } catch (e) {
+    typingEl?.remove();
+    const hint = !healthOk ? " Make sure the backend is running (start.bat)." : "";
+    appendMessage("assistant", `Error: ${e.message}.${hint}`);
+  } finally {
+    isStreaming = false;
+    sendBtn.disabled = false;
+    clearInterval(timerInterval);
+  }
+}
+
+// ── DOM helpers ───────────────────────────────────────────
+function appendMessage(role, text) {
   const div = document.createElement("div");
-  div.className = "ft-step-log";
-  div.textContent = text;
-  ftResults.appendChild(div);
-  ftResults.scrollTop = ftResults.scrollHeight;
+  div.className = `message ${role}`;
+  const label = role === "user" ? "You" : "Bluvo AI";
+  div.innerHTML = `
+    <span class="msg-label">${label}</span>
+    <div class="bubble">${role === "user" ? escapeHtml(text) : renderMarkdown(text)}</div>
+  `;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return div;
 }
 
-function ftClearLogs() {
-  document.getElementById("ft-results").querySelectorAll(".ft-step-log").forEach(el => el.remove());
-}
-
-function ftShowError(msg) {
-  const ftResults = document.getElementById("ft-results");
-  ftClearLogs();
+function appendTyping(text = "Thinking...") {
   const div = document.createElement("div");
-  div.className = "ft-error";
-  div.textContent = msg;
-  ftResults.appendChild(div);
+  div.className = "message assistant";
+  div.innerHTML = `
+    <span class="msg-label">Bluvo AI</span>
+    <div class="bubble typing-bubble">
+      <span class="typing-label">${text}</span>
+      <div class="typing-dots"><span></span><span></span><span></span></div>
+    </div>
+  `;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return div;
 }
 
-// Init chat tab layout
-const chatTabEl = document.getElementById("chat-tab");
-chatTabEl.style.display = "flex";
-chatTabEl.style.flexDirection = "column";
-chatTabEl.style.flex = "1";
-chatTabEl.style.overflow = "hidden";
+function updateTyping(el, text) {
+  const label = el.querySelector(".typing-label");
+  if (label) label.textContent = text;
+}
+
+function appendActionBubble(text) {
+  const div = document.createElement("div");
+  div.className = "message assistant";
+  div.innerHTML = `
+    <span class="msg-label">Action</span>
+    <div class="action-bubble">
+      <div class="action-spinner"></div>
+      <span class="action-text">${escapeHtml(text)}</span>
+    </div>
+  `;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return div;
+}
+
+function updateActionBubble(el, text) {
+  const span = el.querySelector(".action-text");
+  if (span) span.textContent = text;
+}
+
+// ── Markdown renderer ─────────────────────────────────────
+function renderMarkdown(text) {
+  text = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+
+  // Split into lines for line-level processing before escaping
+  const lines = text.split("\n");
+  const processed = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+
+    // Emoji section headers: 🚨 **Title** or 📋 **Title** — rest
+    const sectionMatch = line.match(/^([\u{1F300}-\u{1FFFF}\u{2600}-\u{27BF}🚨📋📈⚠️✅❌🔴🟡🟢]+)\s*\*\*(.+?)\*\*(.*?)$/u);
+    if (sectionMatch) {
+      const rest = sectionMatch[3] ? ` <span style="font-weight:400;color:var(--text-2)">${esc(sectionMatch[3])}</span>` : "";
+      processed.push(`<div class="section-header">${sectionMatch[1]} <strong>${esc(sectionMatch[2])}</strong>${rest}</div>`);
+      continue;
+    }
+
+    // ATX headings
+    const hMatch = line.match(/^#{1,3} (.+)$/);
+    if (hMatch) { processed.push(`<h4>${esc(hMatch[1])}</h4>`); continue; }
+
+    // Numbered list item
+    const numMatch = line.match(/^(\d+)\.\s+(.+)$/);
+    if (numMatch) { processed.push(`<li data-n="${numMatch[1]}">${inlineFormat(numMatch[2])}</li>`); continue; }
+
+    // Bullet list item
+    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (bulletMatch) { processed.push(`<li>${inlineFormat(bulletMatch[1])}</li>`); continue; }
+
+    // CTA closing line
+    if (/which (of these|area)/i.test(line) && line.length < 120) {
+      processed.push(`<div class="cta-line">${inlineFormat(line)}</div>`);
+      continue;
+    }
+
+    // Empty line → paragraph break
+    if (!line) { processed.push("__BREAK__"); continue; }
+
+    // Regular line
+    processed.push(inlineFormat(line));
+  }
+
+  // Join, wrap list items, handle breaks
+  let html = processed.join("\n");
+
+  // Wrap consecutive <li> in <ul>
+  html = html.replace(/(<li[\s\S]*?<\/li>\n?)+/g, (m) => `<ul>${m}</ul>`);
+
+  // Handle paragraph breaks
+  const paras = html.split("__BREAK__").map(s => s.trim()).filter(Boolean);
+  html = paras.map(p => {
+    if (p.startsWith("<") ) return p;
+    return `<p>${p.replace(/\n/g, "<br>")}</p>`;
+  }).join("");
+
+  return html || text;
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function inlineFormat(s) {
+  // Extract markdown links BEFORE escaping so URLs aren't mangled
+  const extracted = [];
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, linkText, url) => {
+    extracted.push({ text: linkText, url });
+    return `\x00${extracted.length - 1}\x00`;
+  });
+
+  // Escape HTML
+  s = esc(s);
+
+  // Restore links as styled anchor tags
+  s = s.replace(/\x00(\d+)\x00/g, (_, i) => {
+    const { text, url } = extracted[+i];
+    return `<a href="${url}" target="_blank" rel="noopener" class="ai-link">${esc(text)}</a>`;
+  });
+
+  return s
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*(.+?)\*/g, "<em>$1</em>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
+function escapeHtml(text) { return esc(text); }
+
+function autoResize() {
+  inputEl.style.height = "auto";
+  inputEl.style.height = Math.min(inputEl.scrollHeight, 110) + "px";
+}
+
+// ── Event listeners ───────────────────────────────────────
+sendBtn.addEventListener("click", () => sendMessage(inputEl.value.trim()));
+inputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendMessage(inputEl.value.trim()); }
+});
+inputEl.addEventListener("input", autoResize);
+
+// ── Init ──────────────────────────────────────────────────
+(async () => {
+  document.head.appendChild(geminiStyle);
+
+  await checkHealth();
+  setInterval(checkHealth, 20000);
+
+  const tabs = await new Promise((r) =>
+    chrome.tabs.query({ active: true, currentWindow: true }, r)
+  );
+  const tab = tabs[0];
+  if (tab?.url?.startsWith("http")) {
+    scanPage(tab.url, tab.title || "", SCAN_WAIT_NOW);
+  } else {
+    setContextLabel("empty", "Navigate to a page");
+    rescanBtn.disabled = false;
+  }
+})();
