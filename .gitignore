@@ -17,6 +17,9 @@ modal_serve.py
 MODAL_DEPLOY.md
 make_icons.py
 
+checking_works/
+crawlers/
+
 # Bluvo credentials (generated at runtime)
 backend/bluvo_config.json
 
